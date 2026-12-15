@@ -10,11 +10,21 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ClaudeCodeExecutor, HarnessRegistry, loadConfig, openDatabase, RunManager, RunRepository } from "@duskfleet/core";
-import { testEnv } from "./helpers.js"; // before @duskfleet/core: drops an inherited CLAUDE_BIN
+import {
+  ClaudeCodeExecutor,
+  HarnessRegistry,
+  loadConfig,
+  openDatabase,
+  RunManager,
+  RunRepository,
+} from "@duskfleet/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { testEnv } from "./helpers.js"; // drops an inherited CLAUDE_BIN; testEnv() for the server child
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeClaude = path.join(here, "fake-claude.js");
+const serverEntry = path.join(here, "..", "dist", "index.js");
 
 function setup() {
   const root = mkdtempSync(path.join(tmpdir(), "duskfleet-model-override-"));
@@ -50,7 +60,7 @@ function setup() {
     db.close();
     rmSync(root, { recursive: true, force: true });
   };
-  return { project: realpathSync(project), runs, repo, cleanup };
+  return { configDir, project: realpathSync(project), runs, repo, cleanup };
 }
 
 /** The model as it appears in the child's argv. */
@@ -96,6 +106,32 @@ test("a real model still wins over the agent's and is recorded", async () => {
     const run = await t.runs.waitForRun(started.id, 15_000);
     assert.equal(argvModel(run.command.argv), "sonnet");
   } finally {
+    t.cleanup();
+  }
+});
+
+test("run_agent over MCP refuses an empty or blank model and names the field", async () => {
+  const t = setup();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry],
+    env: testEnv({ DUSKFLEET_CONFIG: t.configDir, DUSKFLEET_LOG_LEVEL: "warn" }),
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "test-client", version: "0.0.0" });
+  try {
+    await client.connect(transport);
+    for (const model of ["", "  "]) {
+      const result = await client.callTool({
+        name: "run_agent",
+        arguments: { agent_id: "cheap", project_id: "demo", prompt: "hello", model },
+      });
+      assert.equal(result.isError, true, `${JSON.stringify(model)}: expected a refusal`);
+      assert.match(result.content[0].text, /model/, `${JSON.stringify(model)}: ${result.content[0].text}`);
+    }
+    assert.equal(t.repo.list({ limit: 10 }).length, 0, "no run was started");
+  } finally {
+    await client.close();
     t.cleanup();
   }
 });
